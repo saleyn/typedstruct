@@ -6,6 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic
 Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Fixed
+
+- The `:inspect_records` setting is now read from the `:typedstruct` application
+  environment to match the OTP app name, fixing the "application :typed_struct
+  is not available" warning when TypedStruct is used as a dependency. The legacy
+  `:typed_struct` key is still honored (issue #16).
+
 ## 0.5.5 - 2026-11-06
 
 ### Added

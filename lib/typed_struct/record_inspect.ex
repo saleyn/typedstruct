@@ -23,11 +23,6 @@ defmodule TypedStruct.RecordInspect do
                end
              end)
 
-  # Inspect.Algebra.to_doc_with_opts/2 and container_doc_with_opts/6 were added
-  # in Elixir 1.19; they thread inspect options (such as :limit) across
-  # elements.
-  @modern_inspect Version.match?(System.version(), ">= 1.19.0")
-
   @doc """
   Returns true if record printing should be installed, according to the
   `:inspect_records` setting of the `:typedstruct` application (the legacy
@@ -58,17 +53,17 @@ defmodule TypedStruct.RecordInspect do
       :ok
     else
       ignore_conflict? = Code.compiler_options()[:ignore_module_conflict]
-      Code.compiler_options(ignore_module_conflict: true)
+      _ = Code.compiler_options(ignore_module_conflict: true)
 
       try do
         register_loaded_records()
         :code.purge(Elixir.Inspect.Tuple)
-        Code.compile_quoted(@impl_ast, __ENV__.file)
+        _ = Code.compile_quoted(@impl_ast, __ENV__.file)
         :code.purge(Elixir.Inspect.Tuple)
         :persistent_term.put(@installed_key, true)
         :ok
       after
-        Code.compiler_options(ignore_module_conflict: ignore_conflict?)
+        _ = Code.compiler_options(ignore_module_conflict: ignore_conflict?)
       end
     end
   end
@@ -175,6 +170,15 @@ defmodule TypedStruct.RecordInspect do
     Inspect.Algebra.concat([Atom.to_string(key), ": ", Inspect.Algebra.to_doc(value, opts)])
   end
 
+  # Calls a 1.19+ Inspect.Algebra function by a name passed in at run time, so that
+  # analysis against older Elixir versions does not report it as missing.
+  defp call_algebra(fun, args), do: apply(Inspect.Algebra, fun, args)
+
+  defp modern_inspect? do
+    Code.ensure_loaded?(Inspect.Algebra) and
+      function_exported?(Inspect.Algebra, :container_doc_with_opts, 6)
+  end
+
   # Same output as the stdlib's Inspect.Tuple for non-record tuples.
   defp tuple_doc(tuple, opts) do
     open = Inspect.Algebra.color("{", :tuple, opts)
@@ -182,16 +186,19 @@ defmodule TypedStruct.RecordInspect do
     separator = Inspect.Algebra.color(",", :tuple, opts)
     elements = Tuple.to_list(tuple)
 
-    if @modern_inspect do
-      Inspect.Algebra.container_doc_with_opts(
+    # Inspect.Algebra.to_doc_with_opts/2 and container_doc_with_opts/6 were added
+    # in Elixir 1.19; they thread inspect options (such as :limit) across elements.
+    if modern_inspect?() do
+      to_doc = fn term, term_opts -> call_algebra(:to_doc_with_opts, [term, term_opts]) end
+
+      call_algebra(:container_doc_with_opts, [
         open,
         elements,
         close,
         opts,
-        &Inspect.Algebra.to_doc_with_opts/2,
-        separator: separator,
-        break: :flex
-      )
+        to_doc,
+        [separator: separator, break: :flex]
+      ])
     else
       Inspect.Algebra.container_doc(
         open,

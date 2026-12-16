@@ -1,0 +1,346 @@
+name: Tag and Release
+
+on:
+  # Run after a successful push build on main. The package is validated by the
+  # build-package job below before any tag is created.
+  workflow_run:
+    workflows: ["Build"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    # Manual trigger for creating git tags and GitHub releases.
+    # Requires production environment confirmation.
+    inputs:
+      version:
+        description: "Expected version in mix.exs (optional; must match if given)"
+        required: false
+        type: string
+
+jobs:
+  detect:
+    name: Detect version bump
+    runs-on: ubuntu-latest
+    # Only a successful push build of main, or a manual dispatch.
+    if: >
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push') ||
+      github.event_name == 'workflow_dispatch'
+    outputs:
+      should_tag: ${{ steps.resolve.outputs.should_tag }}
+      version:    ${{ steps.resolve.outputs.version }}
+      commit:     ${{ steps.resolve.outputs.commit }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve release version
+        id: resolve
+        env:
+          EVENT_NAME:   ${{ github.event_name }}
+          BUILT_SHA:    ${{ github.event.workflow_run.head_sha }}
+          EVENT_SHA:    ${{ github.sha }}
+          EXPECTED_VSN: ${{ github.event.inputs.version }}
+        run: |
+          # The commit to release is the one that was built (workflow_run) or the
+          # dispatched commit (manual).
+          case "$EVENT_NAME" in
+            workflow_run) COMMIT="$BUILT_SHA" ;;
+            *)            COMMIT="$EVENT_SHA" ;;
+          esac
+
+          # Version as declared in mix.exs at that commit (@version "x.y.z").
+          VERSION=$(git show "$COMMIT:mix.exs" 2>/dev/null | \
+                    sed -nE 's/^[[:space:]]*@version[[:space:]]+"([^"]+)".*/\1/p' | head -n1)
+
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: Could not read @version from mix.exs at $COMMIT"
+            echo "should_tag=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          if [ -n "$EXPECTED_VSN" ] && [ "$EXPECTED_VSN" != "$VERSION" ]; then
+            echo "ERROR: Requested version $EXPECTED_VSN does not match mix.exs version $VERSION at $COMMIT"
+            exit 1
+          fi
+
+          echo "Found version $VERSION in mix.exs at commit ${COMMIT:0:7}"
+
+          # Tags use a "v" prefix (v0.6.3). A version is "bumped" when it has no tag yet.
+          if git tag -l "v$VERSION" | grep -q .; then
+            echo "Tag v$VERSION already exists, skipping"
+            echo "version=$VERSION"  >> $GITHUB_OUTPUT
+            echo "commit=$COMMIT"    >> $GITHUB_OUTPUT
+            echo "should_tag=false"  >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          echo "Version $VERSION is not tagged yet, will create tag and release"
+          echo "version=$VERSION"  >> $GITHUB_OUTPUT
+          echo "commit=$COMMIT"    >> $GITHUB_OUTPUT
+          echo "should_tag=true"   >> $GITHUB_OUTPUT
+
+      - name: Summary
+        if: always()
+        env:
+          SHOULD_TAG: ${{ steps.resolve.outputs.should_tag }}
+          VERSION:    ${{ steps.resolve.outputs.version }}
+          COMMIT:     ${{ steps.resolve.outputs.commit }}
+          EVENT:      ${{ github.event_name }}
+          OUTCOME:    ${{ steps.resolve.outcome }}
+        run: |
+          {
+            echo "### Release Version Detection"
+            echo
+            echo "- **Trigger**: $EVENT"
+            echo "- **Version**: ${VERSION:-_not found_}"
+            echo "- **Commit**: ${COMMIT:-_unknown_}"
+            if [ "$OUTCOME" = "failure" ]; then
+              echo "- **Result**: failed (see the Resolve release version step)"
+            elif [ "$SHOULD_TAG" = "true" ]; then
+              echo "- **Result**: new version, will validate the package, create tag v${VERSION} and release"
+            elif [ -n "$VERSION" ]; then
+              echo "- **Result**: tag v${VERSION} already exists, nothing to do"
+            else
+              echo "- **Result**: no version found, nothing to do"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-package:
+    # Builds the Hex package from the commit being released. Runs before tagging,
+    # so a broken package leaves no tag behind.
+    name: Build Hex package
+    runs-on: ubuntu-latest
+    needs: [detect]
+    if: needs.detect.outputs.should_tag == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Elixir/OTP
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.0"
+          elixir-version: "1.20"
+
+      - name: Fetch the dependencies
+        run: mix deps.get
+
+      - name: Build package
+        run: mix hex.build
+
+  create-tag:
+    name: Create Tag
+    runs-on: ubuntu-latest
+    needs: [detect, build-package]
+    if: needs.detect.outputs.should_tag == 'true'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Don't let checkout persist its own GITHUB_TOKEN credential helper; it
+          # would win over the RELEASE_PAT embedded in the push URL below.
+          persist-credentials: false
+
+      - name: Create and push tag v${{ needs.detect.outputs.version }}
+        env:
+          RELEASE_PAT: ${{ secrets.RELEASE_PAT }}
+        run: |
+          TAG="v${{ needs.detect.outputs.version }}"
+          COMMIT="${{ needs.detect.outputs.commit }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          REMOTE="https://x-access-token:${RELEASE_PAT}@github.com/${{ github.repository }}.git"
+
+          git tag "$TAG" "$COMMIT"
+          git push "$REMOTE" "$TAG"
+
+          {
+            echo "### :bookmark: Tag created"
+            echo
+            echo "- **Tag**: \`$TAG\`"
+            echo "- **Commit**: \`${COMMIT:0:7}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  create-github-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    needs: [detect, create-tag]
+    if: needs.detect.outputs.should_tag == 'true'
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Get changelog entry
+        id: changelog
+        run: |
+          # Section for this version in CHANGELOG.md, e.g. "## 0.6.4 - 2026-12-01"
+          # or "## [0.3.0] - 2022-02-15". Falls back to generated notes when absent.
+          VERSION="${{ needs.detect.outputs.version }}"
+          if [ -f CHANGELOG.md ]; then
+            awk -v v="$VERSION" '
+              $0 ~ "^## \\[?" v "\\]?([ ]|$)" { flag = 1; next }
+              /^## / { flag = 0 }
+              flag
+            ' CHANGELOG.md > changelog.txt
+          fi
+          if [ -s changelog.txt ]; then
+            echo "has_changelog=true" >> $GITHUB_OUTPUT
+          else
+            echo "has_changelog=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Create GitHub Release v${{ needs.detect.outputs.version }}
+        id: release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.detect.outputs.version }}
+          body_path: ${{ steps.changelog.outputs.has_changelog == 'true' && 'changelog.txt' || '' }}
+          generate_release_notes: ${{ steps.changelog.outputs.has_changelog != 'true' }}
+          draft: false
+          prerelease: ${{ contains(needs.detect.outputs.version, 'alpha') || contains(needs.detect.outputs.version, 'beta') || contains(needs.detect.outputs.version, 'rc') }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create Summary for Release v${{ needs.detect.outputs.version }}
+        env:
+          VERSION:     ${{ needs.detect.outputs.version }}
+          COMMIT:      ${{ needs.detect.outputs.commit }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          CHANGELOG:   ${{ steps.changelog.outputs.has_changelog == 'true' && 'CHANGELOG.md' || 'generated release notes' }}
+        run: |
+          {
+            echo "### :label: Created GitHub release \`v$VERSION\`"
+            echo
+            echo "- **Commit**: \`${COMMIT:0:7}\`"
+            echo "- **Release notes**: $CHANGELOG"
+            if [ -n "$RELEASE_URL" ]; then
+              echo "- **URL**: $RELEASE_URL"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-to-hex:
+    name: Publish to Hex.pm
+    runs-on: ubuntu-latest
+    needs: [detect, create-github-release]
+    if: needs.detect.outputs.should_tag == 'true'
+    environment: production
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          # Publish exactly the tagged commit, not whatever main points to now.
+          ref: ${{ needs.detect.outputs.commit }}
+          persist-credentials: false
+
+      - name: Install Elixir/OTP
+        uses: erlef/setup-beam@v1
+        with:
+          otp-version: "29.0"
+          elixir-version: "1.20"
+
+      - name: Fetch the dependencies
+        run: mix deps.get
+
+      - name: Check if version is already published
+        id: should_publish
+        run: |
+          VERSION="${{ needs.detect.outputs.version }}"
+          # Hex returns 404 for a package or version that does not exist yet.
+          if curl -fsS "https://hex.pm/api/packages/typedstruct/releases/$VERSION" >/dev/null 2>&1; then
+            echo "publish=false" >> $GITHUB_OUTPUT
+            echo "Version $VERSION is already published on Hex.pm, skipping"
+          else
+            echo "publish=true" >> $GITHUB_OUTPUT
+            echo "Version $VERSION not yet published, will publish"
+          fi
+
+      - name: Publish to Hex.pm
+        id: publish
+        if: steps.should_publish.outputs.publish == 'true'
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+        run: mix hex.publish --yes
+
+      - name: Summary for Hex.pm publish
+        if: always()
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          ACTION:  ${{ steps.should_publish.outputs.publish }}
+          OUTCOME: ${{ steps.publish.outcome }}
+        run: |
+          case "$ACTION" in
+            true)  RESULT="published to Hex.pm" ;;
+            false) RESULT="skipped (already published on Hex.pm)" ;;
+            *)     RESULT="not run (publish check did not complete)" ;;
+          esac
+          if [ "$OUTCOME" = "failure" ]; then RESULT="FAILED to publish to Hex.pm"; fi
+          {
+            echo "### :package: Hex.pm"
+            echo
+            echo "- **Package**: \`typedstruct $VERSION\`"
+            echo "- **Result**: $RESULT"
+            echo "- **URL**: https://hex.pm/packages/typedstruct/$VERSION"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cleanup-on-publish-failure:
+    # If the Hex.pm publish fails or is cancelled at the production approval, undo the
+    # tag and release created earlier in this run so that a rerun can start again.
+    name: Remove tag and release after failed Hex.pm publish
+    runs-on: ubuntu-latest
+    needs: [detect, create-github-release, publish-to-hex]
+    if: >
+      always() && needs.detect.outputs.should_tag == 'true' &&
+      (needs.publish-to-hex.result == 'failure' || needs.publish-to-hex.result == 'cancelled')
+    permissions:
+      contents: write
+
+    steps:
+      - name: Delete GitHub release and tag
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+          REPO:     ${{ github.repository }}
+          TAG:      v${{ needs.detect.outputs.version }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$REPO" --yes
+            echo "Deleted GitHub release $TAG"
+          else
+            echo "No GitHub release $TAG to delete"
+          fi
+          if git ls-remote --tags "https://github.com/$REPO.git" "refs/tags/$TAG" | grep -q .; then
+            gh api -X DELETE "repos/$REPO/git/refs/tags/$TAG"
+            echo "Deleted tag $TAG"
+          else
+            echo "No tag $TAG to delete"
+          fi
+
+      - name: Summary
+        env:
+          VERSION: ${{ needs.detect.outputs.version }}
+          RESULT:  ${{ needs.publish-to-hex.result }}
+        run: |
+          {
+            echo "### :wastebasket: Rolled back release v$VERSION"
+            echo
+            echo "Hex.pm publish result was \`$RESULT\` (rejected or failed), so the tag and GitHub release were removed."
+          } >> "$GITHUB_STEP_SUMMARY"

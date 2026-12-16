@@ -514,11 +514,14 @@ defmodule TypedStruct do
       }
 
       unless Module.has_attribute?(__MODULE__, :typed_record_meta) do
-        Module.register_attribute(__MODULE__, :typed_record_meta, accumulate: true, persist: true)
-        Module.put_attribute(__MODULE__, :before_compile, {unquote(__MODULE__), :__typed_record_hooks__})
+        Module.register_attribute(__MODULE__, :typed_record_meta,
+          accumulate: true, persist: true)
+        Module.put_attribute(__MODULE__, :before_compile,
+          {unquote(__MODULE__), :__typed_record_hooks__})
       end
 
-      Module.put_attribute(__MODULE__, :typed_record_meta, {unquote(tag), record_metadata})
+      Module.put_attribute(__MODULE__, :typed_record_meta,
+        {unquote(tag), record_metadata})
 
       # Clean up accumulating attributes after each record definition
       Enum.each(unquote(@record_accumulating_attrs), fn attr ->

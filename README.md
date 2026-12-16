@@ -210,7 +210,7 @@ Person.person(name: "John", age: 30)
 
 The `Inspect` protocol respects all standard options like `:pretty`, `:limit`, and `:width`.
 
-**Disabling custom record inspection:** TypedStruct installs a record-aware `Inspect` implementation for tuples when the application starts. It replaces Elixir's built-in `Inspect.Tuple` while the application runs, and restores the original when the application stops. This works in `mix release` builds too. To keep Elixir's default tuple inspection, disable it in your config:
+**Disabling custom record inspection:** When the `typedstruct` application starts, it checks the `:inspect_records` setting. If record printing is enabled, it registers the records of the loaded applications that depend on `typedstruct`, then installs a record-aware `Inspect` implementation for tuples. Records in modules loaded later register themselves when those modules load. The implementation replaces Elixir's built-in `Inspect.Tuple` while the application runs, and restores the original when the application stops. This works in `mix release` builds too. To keep Elixir's default tuple inspection, disable it in your config:
 
 ```elixir
 config :typedstruct, :inspect_records, false
@@ -220,7 +220,28 @@ The setting is read at application start, so `config/runtime.exs` works. The
 legacy `:typed_struct` key (to be deprecated) is used only when `:typedstruct`
 is not set. Enabled by default.
 
-If you list `typedstruct` with `runtime: false`, the application does not start, so call `TypedStruct.RecordInspect.install/0` yourself, or `restore/0` to undo it.
+**Installing record printing without starting the application:** The setup above uses `runtime: false`, so the `typedstruct` application is not started and its start/stop callbacks never run. In that case record printing is not installed automatically. Call the installer yourself, once, before records are printed, for example in your own application's `start/2` or in `config/runtime.exs`:
+
+```elixir
+case TypedStruct.RecordInspect.install() do
+  :ok -> :ok
+  {:error, reason} ->
+    raise "TypedStruct record printing install failed: #{inspect(reason)}"
+end
+```
+
+Notes:
+
+* `install/0` is idempotent and returns `:ok` when record printing is already installed.
+* `install/0` does not check the `:inspect_records` setting. Guard the call with `TypedStruct.RecordInspect.enabled?/0` if you want to honor it:
+
+  ```elixir
+  if TypedStruct.RecordInspect.enabled?(), do: TypedStruct.RecordInspect.install()
+  ```
+
+* Records of the loaded applications that depend on `typedstruct` are registered at install time. Records in modules loaded later register themselves when those modules load.
+* Nothing restores the original `Inspect.Tuple` automatically in this setup. Call `TypedStruct.RecordInspect.restore/0` to undo it.
+* The override applies to the whole VM, not only to your application.
 
 ### Options
 

@@ -14,6 +14,15 @@ Versioning](https://semver.org/spec/v2.0.0.html).
   environment to match the OTP app name, fixing the "application :typed_struct
   is not available" warning when TypedStruct is used as a dependency. The legacy
   `:typed_struct` key is still honored (issue #16).
+- `mix release` no longer fails with "Duplicated modules: 'Elixir.Inspect.Tuple'"
+  (issue #18). The record-aware `Inspect` implementation is no longer compiled into
+  the library. It is compiled and installed when the application starts, and
+  restored when it stops. Record metadata is registered when each record module
+  loads, and for loaded applications that depend on TypedStruct, at install time.
+  Previously, records were registered at compile time only and never in releases.
+- Record-aware tuple inspection is controlled by `config :typedstruct,
+  :inspect_records` (default `true`).
+- Non-record tuples render the same as the stdlib, including with the `:limit` option.
 
 ## 0.5.5 - 2026-11-06
 

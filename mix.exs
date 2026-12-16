@@ -42,6 +42,10 @@ defmodule TypedStruct.MixProject do
     ]
   end
 
+  def application do
+    [mod: {TypedStruct.Application, []}]
+  end
+
   defp deps do
     [
       # Development and test dependencies

@@ -501,7 +501,9 @@ defmodule TypedStruct do
 
       unquote_splicing(generated_blocks)
 
-      # Register this typed record in persistent_term for runtime Inspect support
+      # Record metadata for runtime Inspect support. It is persisted in the beam
+      # and registered when the module loads (see __typed_record_hooks__/1),
+      # because module bodies do not run in a release.
       field_names_for_inspect = Keyword.keys(Enum.reverse(@ts_fields))
       # Get module name without "Elixir." prefix for cleaner output
       module_name = Module.split(__MODULE__) |> Enum.join(".")
@@ -510,12 +512,36 @@ defmodule TypedStruct do
         count: length(field_names_for_inspect),
         module: module_name
       }
-      :persistent_term.put({:typed_record_fields, unquote(tag)}, record_metadata)
+
+      unless Module.has_attribute?(__MODULE__, :typed_record_meta) do
+        Module.register_attribute(__MODULE__, :typed_record_meta, accumulate: true, persist: true)
+        Module.put_attribute(__MODULE__, :before_compile, {unquote(__MODULE__), :__typed_record_hooks__})
+      end
+
+      Module.put_attribute(__MODULE__, :typed_record_meta, {unquote(tag), record_metadata})
 
       # Clean up accumulating attributes after each record definition
       Enum.each(unquote(@record_accumulating_attrs), fn attr ->
         Module.delete_attribute(__MODULE__, attr)
       end)
+    end
+  end
+
+  # Runs at the end of a module that defines typed records. Registers the records'
+  # metadata for runtime Inspect support each time the module is loaded.
+  @doc false
+  defmacro __typed_record_hooks__(env) do
+    records = env.module
+      |> Module.get_attribute(:typed_record_meta)
+      |> Enum.reverse()
+
+    quote do
+      @doc false
+      def __typed_record_on_load__ do
+        TypedStruct.RecordInspect.register_records(unquote(Macro.escape(records)))
+      end
+
+      @on_load :__typed_record_on_load__
     end
   end
 

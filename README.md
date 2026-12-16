@@ -210,11 +210,17 @@ Person.person(name: "John", age: 30)
 
 The `Inspect` protocol respects all standard options like `:pretty`, `:limit`, and `:width`.
 
-**Disabling custom record inspection:** TypedStruct implements a custom `Inspect` protocol for tuples to provide this nice formatting. If you want to use the default Elixir tuple inspection instead, disable it in your config:
+**Disabling custom record inspection:** TypedStruct installs a record-aware `Inspect` implementation for tuples when the application starts. It replaces Elixir's built-in `Inspect.Tuple` while the application runs, and restores the original when the application stops. This works in `mix release` builds too. To keep Elixir's default tuple inspection, disable it in your config:
 
 ```elixir
 config :typedstruct, :inspect_records, false
 ```
+
+The setting is read at application start, so `config/runtime.exs` works. The
+legacy `:typed_struct` key (to be deprecated) is used only when `:typedstruct`
+is not set. Enabled by default.
+
+If you list `typedstruct` with `runtime: false`, the application does not start, so call `TypedStruct.RecordInspect.install/0` yourself, or `restore/0` to undo it.
 
 ### Options
 
